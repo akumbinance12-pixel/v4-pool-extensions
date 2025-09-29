@@ -29,11 +29,21 @@ contract UniV3SwapExtension is IClankerHookV2PoolExtension, Ownable {
     error InvalidFirstFeeAdmin();
     error InvalidFirstFeePreference();
     error OnlyApprovedHooks();
+    error InvalidBuyBackRecipientAPercent();
+    error InvalidBuyBackRecipientB();
 
     event PoolInitialized(PoolId poolId, address clanker, uint16 feeBps);
-    event BuyBackRecipientSet(address previousBuyBackRecipient, address newBuyBackRecipient);
+    event BuyBackRecipientsSet(
+        address buyBackRecipientA, address buyBackRecipientB, uint256 buyBackRecipientAPercent
+    );
     event HookApproved(address hook);
-    event SwappedBack(address inputToken, address outputToken, uint256 amountIn, uint256 amountOut);
+    event SwappedBack(
+        address inputToken,
+        address outputToken,
+        uint256 amountIn,
+        uint256 amountOutA,
+        uint256 amountOutB
+    );
 
     IClankerFeeLocker immutable feeLocker;
     ISwapRouterV3 immutable uniV3Router;
@@ -46,8 +56,10 @@ contract UniV3SwapExtension is IClankerHookV2PoolExtension, Ownable {
     address public immutable outputToken;
     uint24 public immutable uniV3Fee;
 
-    // address to receive the bought tokens
-    address public buyBackRecipient;
+    // addresses to receive the bought tokens
+    address public buyBackRecipientA;
+    address public buyBackRecipientB;
+    uint256 public buyBackRecipientAPercent;
 
     constructor(
         address _owner,
@@ -56,7 +68,9 @@ contract UniV3SwapExtension is IClankerHookV2PoolExtension, Ownable {
         address _inputToken,
         address _outputToken,
         uint24 _uniV3Fee,
-        address _buyBackRecipient,
+        address _buyBackRecipientA,
+        address _buyBackRecipientB,
+        uint256 _buyBackRecipientAPercent,
         address[] memory _approvedHooks
     ) Ownable(_owner) {
         feeLocker = IClankerFeeLocker(_feeLocker);
@@ -64,9 +78,21 @@ contract UniV3SwapExtension is IClankerHookV2PoolExtension, Ownable {
         inputToken = _inputToken;
         outputToken = _outputToken;
         uniV3Fee = _uniV3Fee;
-        buyBackRecipient = _buyBackRecipient;
+        buyBackRecipientA = _buyBackRecipientA;
+        buyBackRecipientB = _buyBackRecipientB;
+        buyBackRecipientAPercent = _buyBackRecipientAPercent;
+
+        // approve hooks
         for (uint256 i = 0; i < _approvedHooks.length; i++) {
             approvedHooks[_approvedHooks[i]] = true;
+        }
+
+        // check buy back recipient percentages are valid
+        if (_buyBackRecipientAPercent == 0 || _buyBackRecipientAPercent > 100) {
+            revert InvalidBuyBackRecipientAPercent();
+        }
+        if (_buyBackRecipientAPercent == 100 && _buyBackRecipientB != address(0)) {
+            revert InvalidBuyBackRecipientB();
         }
     }
 
@@ -78,10 +104,23 @@ contract UniV3SwapExtension is IClankerHookV2PoolExtension, Ownable {
     }
 
     // change the address that receives the bought back fees
-    function setBuyBackRecipient(address _buyBackRecipient) external onlyOwner {
-        address previousBuyBackRecipient = buyBackRecipient;
-        buyBackRecipient = _buyBackRecipient;
-        emit BuyBackRecipientSet(previousBuyBackRecipient, buyBackRecipient);
+    function setBuyBackRecipients(
+        address _buyBackRecipientA,
+        address _buyBackRecipientB,
+        uint256 _buyBackRecipientAPercent
+    ) external onlyOwner {
+        buyBackRecipientA = _buyBackRecipientA;
+        buyBackRecipientB = _buyBackRecipientB;
+        buyBackRecipientAPercent = _buyBackRecipientAPercent;
+
+        if (_buyBackRecipientAPercent == 0 || _buyBackRecipientAPercent > 100) {
+            revert InvalidBuyBackRecipientAPercent();
+        }
+        if (_buyBackRecipientAPercent == 100 && _buyBackRecipientB != address(0)) {
+            revert InvalidBuyBackRecipientB();
+        }
+
+        emit BuyBackRecipientsSet(buyBackRecipientA, buyBackRecipientB, buyBackRecipientAPercent);
     }
 
     // add new hooks the the approved hooks list
@@ -148,7 +187,7 @@ contract UniV3SwapExtension is IClankerHookV2PoolExtension, Ownable {
     function afterSwap(
         PoolKey calldata,
         IPoolManager.SwapParams calldata,
-        BalanceDelta delta,
+        BalanceDelta,
         bool,
         bytes calldata
     ) external onlyApprovedHooks {
@@ -174,7 +213,7 @@ contract UniV3SwapExtension is IClankerHookV2PoolExtension, Ownable {
             tokenIn: inputToken,
             tokenOut: outputToken,
             fee: uniV3Fee,
-            recipient: buyBackRecipient,
+            recipient: address(this),
             amountIn: amountIn,
             amountOutMinimum: 0,
             sqrtPriceLimitX96: 0
@@ -183,8 +222,19 @@ contract UniV3SwapExtension is IClankerHookV2PoolExtension, Ownable {
         // swap the fees for the output token
         uint256 amountOut = uniV3Router.exactInputSingle(swapBackParams);
 
+        // send the output token to the buy back recipients
+        uint256 amountOutA = amountOut * buyBackRecipientAPercent / 100;
+        uint256 amountOutB = amountOut - amountOutA;
+
+        if (amountOutA > 0) {
+            SafeERC20.safeTransfer(IERC20(outputToken), buyBackRecipientA, amountOutA);
+        }
+        if (amountOutB > 0) {
+            SafeERC20.safeTransfer(IERC20(outputToken), buyBackRecipientB, amountOutB);
+        }
+
         // record the amount swapped
-        emit SwappedBack(inputToken, outputToken, amountIn, amountOut);
+        emit SwappedBack(inputToken, outputToken, amountIn, amountOutA, amountOutB);
     }
 
     // Withdraw ETH from the contract

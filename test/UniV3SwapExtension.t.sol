@@ -56,6 +56,8 @@ contract ClankerHookV2UniV3SwapExtensionTest is ClankerTestBase {
             address(bankrClanker),
             bankrFee,
             address(bob),
+            address(caleb),
+            75,
             approvedHooks
         );
 
@@ -103,17 +105,49 @@ contract ClankerHookV2UniV3SwapExtensionTest is ClankerTestBase {
 
     function test_ChangeBuyBackRecipient() public {
         // check the initial buy back recipient is correct
-        assertEq(uniV3SwapBack.buyBackRecipient(), bob);
+        assertEq(uniV3SwapBack.buyBackRecipientA(), bob);
+        assertEq(uniV3SwapBack.buyBackRecipientB(), caleb);
+        assertEq(uniV3SwapBack.buyBackRecipientAPercent(), 75);
 
         // see wrong owner revert
         vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, alice));
         vm.prank(alice);
-        uniV3SwapBack.setBuyBackRecipient(address(bob));
+        uniV3SwapBack.setBuyBackRecipients(address(bob), address(caleb), 75);
 
         // see that the buy back recipient can be updated by the correct owner
         vm.prank(defaultTokenDeployer);
-        uniV3SwapBack.setBuyBackRecipient(address(alice));
-        assertEq(uniV3SwapBack.buyBackRecipient(), address(alice));
+        uniV3SwapBack.setBuyBackRecipients(address(alice), address(bob), 50);
+        assertEq(uniV3SwapBack.buyBackRecipientA(), address(alice));
+        assertEq(uniV3SwapBack.buyBackRecipientB(), address(bob));
+        assertEq(uniV3SwapBack.buyBackRecipientAPercent(), 50);
+
+        // setting buy back recipient a percent higher than 100 reverts
+        vm.expectRevert(
+            abi.encodeWithSelector(UniV3SwapExtension.InvalidBuyBackRecipientAPercent.selector)
+        );
+        vm.prank(defaultTokenDeployer);
+        uniV3SwapBack.setBuyBackRecipients(address(alice), address(bob), 101);
+
+        // setting buy back recipient a percent to zero reverts
+        vm.expectRevert(
+            abi.encodeWithSelector(UniV3SwapExtension.InvalidBuyBackRecipientAPercent.selector)
+        );
+        vm.prank(defaultTokenDeployer);
+        uniV3SwapBack.setBuyBackRecipients(address(alice), address(bob), 0);
+
+        // setting buy back recipient a percent to 100 and buy back recipient b to not zero reverts
+        vm.expectRevert(
+            abi.encodeWithSelector(UniV3SwapExtension.InvalidBuyBackRecipientB.selector)
+        );
+        vm.prank(defaultTokenDeployer);
+        uniV3SwapBack.setBuyBackRecipients(address(alice), address(bob), 100);
+
+        // setting buy back recipient a percent to 100 and buy back recipient b to zero is ok
+        vm.prank(defaultTokenDeployer);
+        uniV3SwapBack.setBuyBackRecipients(address(alice), address(0), 100);
+        assertEq(uniV3SwapBack.buyBackRecipientA(), address(alice));
+        assertEq(uniV3SwapBack.buyBackRecipientB(), address(0));
+        assertEq(uniV3SwapBack.buyBackRecipientAPercent(), 100);
     }
 
     function test_AddApprovedHook() public {
@@ -187,9 +221,59 @@ contract ClankerHookV2UniV3SwapExtensionTest is ClankerTestBase {
         assertNotEq(amountOut, 0);
 
         // see that bob has received bankr token
-        uint256 bankrBalance = IERC20(bankrClanker).balanceOf(bob);
-        console.log("bob's bankrBalance", bankrBalance);
-        assertGt(bankrBalance, 0);
+        uint256 bobBankrBalance = IERC20(bankrClanker).balanceOf(bob);
+        console.log("bob's bankrBalance", bobBankrBalance);
+        assertGt(bobBankrBalance, 0);
+
+        // see that caleb has received bankr token
+        uint256 calebBankrBalance = IERC20(bankrClanker).balanceOf(caleb);
+        console.log("caleb's bankrBalance", calebBankrBalance);
+        assertGt(calebBankrBalance, 0);
+
+        // see that caleb's amount is a third of bob's amount
+        assertEq(bobBankrBalance + 1, calebBankrBalance * 3);
+    }
+
+    function test_BankrSwapBack100PercentA() public {
+        // deploy pool
+        (address token, PoolKey memory poolKey) =
+            deployTokenGeneratePoolKey(baseDeploymentConfig, true);
+        approveTokens(alice, token);
+        enableFeeClaiming();
+
+        // see bob's bankr balance is 0
+        assertEq(IERC20(bankrClanker).balanceOf(bob), 0);
+
+        // see zero's bankr balance is 0
+        assertEq(IERC20(bankrClanker).balanceOf(address(0)), 0);
+
+        // see caleb's bankr balance is 0
+        assertEq(IERC20(bankrClanker).balanceOf(caleb), 0);
+
+        // change buy back recipient to 100% a
+        vm.prank(defaultTokenDeployer);
+        uniV3SwapBack.setBuyBackRecipients(address(bob), address(0), 100);
+
+        // swap both ways to have fees to make bnkr purchase with
+        uint256 amountOut = swapExactInputSingle(alice, poolKey, weth, 100 ether);
+        assertNotEq(amountOut, 0);
+        amountOut = swapExactInputSingle(alice, poolKey, token, uint128(amountOut));
+        assertNotEq(amountOut, 0);
+
+        // see that bob has received bankr token
+        uint256 bobBankrBalance = IERC20(bankrClanker).balanceOf(bob);
+        console.log("bob's bankrBalance", bobBankrBalance);
+        assertGt(bobBankrBalance, 0);
+
+        // see that zero received zero bankr token
+        uint256 zeroBankrBalance = IERC20(bankrClanker).balanceOf(address(0));
+        console.log("zero's bankrBalance", zeroBankrBalance);
+        assertEq(zeroBankrBalance, 0);
+
+        // see that caleb has received bankr token
+        uint256 calebBankrBalance = IERC20(bankrClanker).balanceOf(caleb);
+        console.log("caleb's bankrBalance", calebBankrBalance);
+        assertEq(calebBankrBalance, 0);
     }
 
     function test_donationIsOk() public {
@@ -220,5 +304,10 @@ contract ClankerHookV2UniV3SwapExtensionTest is ClankerTestBase {
         uint256 bankrBalance = IERC20(bankrClanker).balanceOf(bob);
         console.log("bob's bankrBalance", bankrBalance);
         assertGt(bankrBalance, 0);
+
+        // see that caleb has received bankr token
+        uint256 calebBankrBalance = IERC20(bankrClanker).balanceOf(caleb);
+        console.log("caleb's bankrBalance", calebBankrBalance);
+        assertGt(calebBankrBalance, 0);
     }
 }
